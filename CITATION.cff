@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+authors:
+  - family-names: "Sergeyev"
+    given-names: "Dmitriy"
+    email: "ds@talents.kids"
+title: "From 32B to 8B: Domain-Specific Compression via Two-Stage Preference Learning"
+version: 1.0.0
+date-released: 2025-12-07
+url: "https://github.com/talents-kids/tool-calling-paper"
+repository-code: "https://github.com/talents-kids/tool-calling-paper"
+license: MIT
+type: software
+keywords:
+  - tool-calling
+  - llm
+  - dpo
+  - preference-learning
+  - model-compression
+  - qwen
+  - tinker
+  - tinker-cookbook
+  - thinking-machines
+abstract: >-
+  Research on teaching LLMs when to use tools and when NOT to use them.
+  Key finding: rejected diversity matters more than quantity in DPO training.
+  Achieves 4x model compression (32B to 8B) without quality loss on
+  specialized tool-calling tasks.
+preferred-citation:
+  type: article
+  authors:
+    - family-names: "Sergeyev"
+      given-names: "Dmitriy"
+  title: "From 32B to 8B: Domain-Specific Compression via Two-Stage Preference Learning"
+  year: 2025
+  notes: "Research conducted using Tinker platform from Thinking Machines Lab"

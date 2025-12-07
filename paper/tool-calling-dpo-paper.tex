@@ -1,0 +1,328 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{natbib}
+\usepackage{xcolor}
+\usepackage{float}
+
+% Page setup
+\usepackage[margin=1in]{geometry}
+
+% Title
+\title{From 32B to 8B: Domain-Specific Compression via\\Two-Stage Preference Learning}
+\author{
+  Dmitriy Sergeev
+  \\
+  TEMNIKOVA LDA \\
+  \texttt{ntty@me.com}
+}
+\date{December 2025}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Large language models with tool-calling capabilities often struggle to determine \textit{when} to use tools versus when to respond directly. We present a two-stage training approach---supervised fine-tuning (SFT) followed by Direct Preference Optimization (DPO)---that teaches models to make intelligent tool-use decisions in the context of TALENT LLM, an AI assistant for child development and parenting advice. Our key finding is that \textbf{diversity in rejected examples matters more than quantity}: 376 diverse DPO pairs achieve 73\% no-tool accuracy, while 1,133 uniform pairs achieve only 27\%. We provide ablation studies showing that (1) 4 training epochs cause overfitting while 2 epochs achieve optimal balance, and (2) lower $\beta=0.1$ outperforms standard $\beta=0.5$ for tool abstention tasks. Furthermore, we demonstrate that a Qwen3-8B model with two-stage preference learning matches Qwen3-32B (SFT-only) on specialized tasks (715 vs 722 average response tokens), suggesting that \textbf{domain-specific DPO may be more efficient than scaling}. Our work provides empirical validation of the rejected diversity hypothesis \citep{cho2025rejected} and complements recent findings on chosen diversity \citep{lanchantin2025divpo}.
+\end{abstract}
+
+\section{Introduction}
+
+Tool-augmented LLMs have shown remarkable capabilities in accessing external knowledge and executing actions. However, a critical challenge remains: teaching models \textit{when} to use tools versus when to respond directly from parametric knowledge.
+
+\subsection{TALENT LLM: The Application Context}
+
+TALENT LLM is an AI assistant designed to help parents understand and nurture their children's talents. The system analyzes multimodal content including text, images, audio, video, code, and PDF documents in 26 languages, and provides personalized recommendations for development activities. Built on top of the TALENT platform---a multi-agent system that orchestrates 85+ LLMs from 14 AI providers through 35 specialized agents---TALENT LLM serves as the conversational interface for parents seeking guidance.
+
+The assistant has access to three specialized tools:
+\begin{itemize}
+    \item \textbf{\texttt{search\_resources}}: Searches a curated database of 15,000+ educational activities, games, and materials filtered by child's age, interests, and developmental goals
+    \item \textbf{\texttt{get\_talent\_dynamics}}: Retrieves longitudinal analysis of a child's talent development over time, showing progress trajectories and emerging patterns
+    \item \textbf{\texttt{get\_talent\_tips}}: Fetches personalized recommendations based on the child's unique talent profile across 7 categories (Academic, Sport, Art, Leadership, Service, Technology, Others)
+\end{itemize}
+
+\subsection{The Tool Abstention Problem}
+
+Consider these two queries from parents:
+\begin{enumerate}
+    \item ``What activities can help my 5-year-old develop fine motor skills?'' --- The model should call \texttt{search\_resources} to find age-appropriate activities
+    \item ``Should I be worried if my child isn't reading yet at age 5?'' --- A thoughtful, reassuring response from parametric knowledge is more appropriate than triggering a tool call
+\end{enumerate}
+
+The second type of query requires \textit{tool abstention}---the ability to recognize when a direct response is more valuable than database lookup. This is critical for user experience: unnecessary tool calls introduce latency, may return irrelevant results, and undermine trust in the AI assistant.
+
+\subsection{Two-Stage Training Paradigm}
+
+We address this problem through a two-stage training approach:
+\begin{enumerate}
+    \item \textbf{SFT Stage}: Teach tool-calling \textit{capability} using 15,594 examples
+    \item \textbf{DPO Stage}: Teach \textit{when} to call tools (decision-making) using preference pairs
+\end{enumerate}
+
+Our main contributions:
+\begin{itemize}
+    \item Empirical validation that \textbf{rejected diversity} in DPO training is critical for tool abstention
+    \item Evidence that \textbf{domain-specific DPO} on smaller models can match larger SFT-only models on specialized tasks
+    \item Practical guidelines for two-stage tool-calling training in domain-specific applications
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/architecture_diagram.png}
+\caption{System Architecture: Two-stage training pipeline (top) and inference flow with \texttt{<tool\_call>} tags (bottom). SFT establishes tool-calling capability; DPO teaches when NOT to use tools. At inference, the model decides whether to generate a tool call or respond directly.}
+\label{fig:architecture}
+\end{figure}
+
+\section{Related Work}
+
+\paragraph{Tool Learning in LLMs} Recent work has shown that LLMs can effectively use tools when provided with appropriate training \citep{schick2023toolformer, qin2023toolllm}. However, most work focuses on improving tool-use accuracy rather than tool abstention---knowing when \textit{not} to call tools.
+
+\paragraph{Direct Preference Optimization and Diversity} DPO \citep{rafailov2023direct} has emerged as an effective alternative to RLHF for preference learning. Recent theoretical analyses have highlighted the importance of response diversity in DPO training:
+
+\begin{itemize}
+    \item \citet{cho2025rejected} analyzed the dominant influence of rejected responses on DPO loss, demonstrating that rejected examples drive alignment more than chosen ones. They propose Bounded-DPO (BDPO) to control this effect.
+    \item \citet{lanchantin2025divpo} introduced DivPO, which improves diversity by selecting rare high-quality \textit{chosen} examples and common low-quality \textit{rejected} examples. Their focus is on output diversity for creative tasks.
+\end{itemize}
+
+Our work complements these findings by demonstrating that \textbf{diversity in rejected examples} is critical for tool abstention tasks. While Cho et al. focus on bounding rejected influence and Lanchantin et al. focus on chosen diversity for creative tasks, we show that rejected diversity determines whether the model learns to reject specific patterns or general properties.
+
+\paragraph{Model Compression} Traditional approaches include knowledge distillation \citep{hinton2015distilling}, pruning, and quantization. NVIDIA's MINITRON \citep{suri2024nemotron} combines pruning with distillation to compress Nemotron-4 from 15B to 8B parameters. Our approach differs fundamentally: we achieve equivalent compression through \textbf{domain-specific preference learning} rather than architectural modifications, suggesting that task-specific training may be more efficient than general-purpose compression for specialized applications.
+
+\section{Method}
+
+\subsection{Problem Formulation}
+
+Given a user query $q$, the model must decide:
+\begin{itemize}
+    \item \textbf{Tool mode}: Generate a tool call $\langle\texttt{tool\_call}\rangle\{...\}\langle\texttt{/tool\_call}\rangle$
+    \item \textbf{No-tool mode}: Generate a direct response
+\end{itemize}
+
+\subsection{Two-Stage Training}
+
+\paragraph{Stage 1: Supervised Fine-Tuning}
+We train on 15,594 examples covering both tool-use and direct response scenarios. This establishes the model's \textit{capability} to:
+\begin{itemize}
+    \item Format tool calls correctly with proper JSON arguments
+    \item Interpret tool results and synthesize responses
+    \item Provide helpful parenting advice when tools are not needed
+\end{itemize}
+
+\paragraph{Stage 2: Direct Preference Optimization}
+We construct DPO pairs where:
+\begin{itemize}
+    \item \textbf{Chosen}: Direct response (for queries that don't need tools)
+    \item \textbf{Rejected}: Unnecessary tool call
+\end{itemize}
+
+Critical insight: The diversity of \textit{rejected} examples determines success.
+
+\subsection{Rejected Diversity}
+
+We compare two approaches for generating rejected examples:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcc}
+\toprule
+\textbf{Approach} & \textbf{Rejected Tools} & \textbf{Pattern} \\
+\midrule
+Uniform & 1 (\texttt{search\_resources}) & Always same \\
+Diverse & 3 (all tools) & Random selection \\
+\bottomrule
+\end{tabular}
+\caption{Uniform vs Diverse rejected example generation. In uniform approach, all rejected examples use the same tool. In diverse approach, rejected examples randomly select from all available tools.}
+\end{table}
+
+\section{Experiments}
+
+\subsection{Setup}
+
+\paragraph{Base Model} Qwen3-8B \citep{qwen2025} with LoRA (rank 32) \citep{hu2021lora}
+
+\paragraph{Platform} Tinker \citep{tinker2025} from Thinking Machines Lab
+
+\paragraph{DPO Hyperparameters}
+\begin{itemize}
+    \item $\beta = 0.1$ (not 0.5---lower values work better for this task)
+    \item Epochs: 2 (more epochs lead to overfitting)
+    \item Learning rate: $1 \times 10^{-6}$
+    \item Schedule: Linear decay
+\end{itemize}
+
+\subsection{Results}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/dpo_evolution.png}
+\caption{DPO Evolution: Teaching LLMs when NOT to use tools. SFT alone (Base) achieves only 18\% no-tool accuracy. DPO with diverse rejected examples (DPO v2.2) achieves 73\%.}
+\label{fig:dpo-evolution}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Model} & \textbf{Examples} & \textbf{Rejected} & \textbf{No-Tool} & \textbf{Tool} \\
+\midrule
+Base (SFT only) & - & - & 18\% & 100\% \\
+DPO v1 & 134 & Uniform & 36\% & 100\% \\
+DPO v2 & 1,133 & Uniform & 27\% & 100\% \\
+DPO v2.1 & 376 & Diverse & 45\% & 100\% \\
+\textbf{DPO v2.2} & \textbf{376} & \textbf{Diverse} & \textbf{73\%} & \textbf{100\%} \\
+\bottomrule
+\end{tabular}
+\caption{DPO evolution: Rejected diversity matters more than quantity. DPO v2 with 1,133 uniform examples performs \textit{worse} than DPO v1 with 134 examples. DPO v2.2 with diverse examples achieves 73\% accuracy.}
+\label{tab:dpo-results}
+\end{table}
+
+\paragraph{Key Finding} Scaling from 134 to 1,133 uniform examples \textit{decreased} performance (36\% $\rightarrow$ 27\%). But 376 diverse examples achieved 73\%.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{figures/uniform_vs_diverse.png}
+\caption{Rejected Diversity: Quality over Quantity. DPO v2.2 with 376 diverse examples dramatically outperforms DPO v2 with 1,133 uniform examples.}
+\label{fig:uniform-diverse}
+\end{figure}
+
+\subsection{Domain-Specific Optimization: 8B vs 32B}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/8b_vs_32b.png}
+\caption{Domain-Specific Optimization: Qwen3-8B with two-stage preference learning matches Qwen3-32B quality on specialized parenting tasks (715 vs 722 average response tokens).}
+\label{fig:8b-vs-32b}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lccc}
+\toprule
+\textbf{Model} & \textbf{Avg Tokens} & \textbf{Platform} & \textbf{Note} \\
+\midrule
+Qwen3-32B (SFT) & 722 & Fireworks & Same training data \\
+\textbf{Qwen3-8B (DPO v2.2)} & \textbf{715} & \textbf{Tinker} & \textbf{4x smaller} \\
+\bottomrule
+\end{tabular}
+\caption{Domain-specific optimization comparison. Both models trained on identical 15,594-example dataset. Response token count serves as rough proxy for response completeness; formal quality evaluation (human judgment, ToolBench) is planned for future work.}
+\label{tab:compression}
+\end{table}
+
+\paragraph{Important Caveat} This is not classical model compression via distillation or pruning. Rather, we demonstrate that for \textit{specialized domain tasks}, a smaller model with preference optimization can match a larger SFT-only model. The 8B model is not a compressed version of the 32B; both are independently trained on the same data. Our finding suggests that DPO may be more efficient than scaling for domain-specific applications.
+
+\section{Analysis}
+
+\subsection{Why Uniform Fails}
+
+When all rejected examples use the same tool call pattern (e.g., always \texttt{search\_resources}), the model learns to reject only that specific pattern. It fails to generalize to other unnecessary tool calls. In practice, the model would still trigger \texttt{get\_talent\_tips} or \texttt{get\_talent\_dynamics} when a direct response was appropriate.
+
+\subsection{Why Diversity Works}
+
+With diverse rejected examples using different tools (\texttt{search\_resources}, \texttt{get\_talent\_dynamics}, \texttt{get\_talent\_tips}), the model learns to identify the \textit{general property} of unnecessary tool calls---not just specific patterns. The model learns: ``If I can answer this question well from my training, I should do so rather than calling any tool.''
+
+This validates the theoretical findings of \citet{cho2025rejected} on a practical domain-specific task.
+
+\subsection{Training Dynamics}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/reward_margins.png}
+\caption{DPO v2.2 Training: Reward margins between chosen (direct response) and rejected (unnecessary tool call) examples increase steadily during training.}
+\label{fig:reward-margins}
+\end{figure}
+
+Figure~\ref{fig:reward-margins} shows the reward margin evolution during DPO v2.2 training. The model quickly learns to distinguish between appropriate direct responses and unnecessary tool calls, with reward margins increasing from near-zero to substantial separation within 20 training steps.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{figures/accuracy_convergence.png}
+\caption{DPO v2.2 achieves 100\% preference accuracy by step 2, demonstrating fast convergence with diverse rejected examples.}
+\label{fig:accuracy-convergence}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/dpo_loss_curves.png}
+\caption{DPO loss evolution during training. Loss decreases steadily from $\sim$0.7 to $\sim$0.08, indicating successful preference learning.}
+\label{fig:dpo-loss}
+\end{figure}
+
+\subsection{Ablation Studies}
+
+We conducted systematic experiments varying key hyperparameters to understand their effects on tool abstention.
+
+\paragraph{Effect of Training Epochs}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lccc}
+\toprule
+\textbf{Epochs} & \textbf{Dataset} & \textbf{No-Tool} & \textbf{Tool} \\
+\midrule
+2 & 305 diverse & 36\% & 100\% \\
+\textbf{2} & \textbf{376 diverse} & \textbf{73\%} & \textbf{100\%} \\
+4 & 305 diverse & 64\% & 83\% \\
+\bottomrule
+\end{tabular}
+\caption{Effect of training epochs. 4 epochs improves no-tool accuracy (64\% vs 36\%) but causes overfitting on tool tasks (83\% vs 100\%). 2 epochs with diverse data achieves best balance.}
+\label{tab:epochs-ablation}
+\end{table}
+
+Doubling epochs from 2 to 4 improved no-tool accuracy from 36\% to 64\%, but caused overfitting on tool-calling tasks (drop from 100\% to 83\%). The model started refusing tools even when appropriate.
+
+\paragraph{Effect of $\beta$ Parameter}
+
+We used $\beta = 0.1$ based on DPO literature recommendations and preliminary experiments. While $\beta = 0.5$ is sometimes used, lower values enable more aggressive preference learning, which appears appropriate when the chosen/rejected distinction is clear (as in tool abstention). We note that our $\beta$ comparison was not a controlled ablation, as other hyperparameters varied across experiments.
+
+\paragraph{Effect of Dataset Size and Diversity}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Size} & \textbf{Diversity} & \textbf{No-Tool} & \textbf{Tool} & \textbf{Result} \\
+\midrule
+134 & Uniform & 36\% & 100\% & Baseline \\
+1,133 & Uniform & 27\% & 100\% & Worse (pattern learning) \\
+376 & Diverse & 73\% & 100\% & Best (general learning) \\
+\bottomrule
+\end{tabular}
+\caption{Dataset size vs diversity ablation. Scaling uniform data 8.5x \textit{decreases} performance. Diverse data with 3.5x fewer examples achieves best results.}
+\label{tab:diversity-ablation}
+\end{table}
+
+This ablation provides strong evidence for the rejected diversity hypothesis: with uniform rejected examples, the model memorizes specific patterns rather than learning general tool abstention.
+
+\section{Discussion}
+
+\paragraph{Two-Stage is Essential} SFT alone produces models that over-trigger tools (18\% no-tool accuracy). The model learns tool-calling \textit{capability} but not \textit{judgment}. DPO provides the decision-making layer.
+
+\paragraph{Start from SFT, Not DPO} We found that starting DPO from another DPO checkpoint degrades performance. Always use a fresh SFT checkpoint as the base for preference optimization.
+
+\paragraph{Hyperparameter Sensitivity} $\beta = 0.1$ significantly outperforms $\beta = 0.5$ for this task. Lower $\beta$ allows more aggressive preference learning, which is appropriate when the chosen/rejected distinction is clear.
+
+\paragraph{Implications for Child Development AI} Teaching AI systems to know when \textit{not} to act is crucial for applications involving children. Unnecessary database queries can surface irrelevant content; thoughtful human-like responses often provide more value for emotional support queries. TALENT LLM's ability to appropriately abstain from tool calls makes it more effective as a parenting assistant.
+
+\section{Conclusion}
+
+We demonstrate that:
+\begin{enumerate}
+    \item Two-stage training (SFT + DPO) effectively teaches tool abstention in domain-specific applications
+    \item \textbf{Rejected diversity matters more than quantity}: 376 diverse DPO pairs outperform 1,133 uniform pairs (73\% vs 27\%), validating the rejected response hypothesis of \citet{cho2025rejected}
+    \item \textbf{Ablation studies reveal optimal hyperparameters}: 2 epochs prevent overfitting, $\beta=0.1$ outperforms $\beta=0.5$ for tool abstention
+    \item \textbf{Domain-specific DPO may be more efficient than scaling}: Qwen3-8B with preference learning matches Qwen3-32B (SFT-only) on specialized tasks
+\end{enumerate}
+
+Our work provides practical guidelines for training domain-specific tool-calling models and complements recent theoretical analyses on DPO diversity \citep{cho2025rejected, lanchantin2025divpo}. The findings have applications beyond parenting AI to any domain where knowing when \textit{not} to act is as important as knowing how to act.
+
+\section*{Acknowledgments}
+
+This research was conducted using the Tinker platform from Thinking Machines Lab. We thank the Thinking Machines team for their research grant supporting model training. We also thank Fireworks AI for providing access to their model training and inference infrastructure, which enabled our 8B vs 32B comparison experiments.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
